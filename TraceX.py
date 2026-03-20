@@ -401,6 +401,12 @@ class TraceX:
                     if not thr_status[event.information_1].waiting:
                         thr_status[event.information_1].waiting = True
                         thr_status[event.information_1].waiting_start = self.get_timestamp(sequential, event.time_stamp, tick_freq)
+                    # Preemption
+                    if self.check_highest_prio_thread(thr_status, thread_executing) != thread_executing:
+                        if not thr_status[thread_executing].waiting:
+                            thr_status[thread_executing].waiting = True
+                            thr_status[thread_executing].waiting_start = self.get_timestamp(sequential, event.time_stamp, tick_freq)
+                        new_thread_ptr = self.check_highest_prio_thread(thr_status)
                 case TraceEvents.TX_TRACE_THREAD_SUSPEND:
                     thr_status[event.information_1].waiting = False
                     new_thread_ptr = self.check_highest_prio_thread(thr_status)
@@ -419,32 +425,16 @@ class TraceX:
 
             if thread_executing != new_thread_ptr:
                 # a new thread has started, block can be created for last thread.
-
-                # for some event types the timestamp marks the end of the last thread
-                if event.event_id == TraceEvents.TX_TRACE_RUNNING or event.event_id == TraceEvents.TX_TRACE_ISR_ENTER or event.event_id == TraceEvents.TX_TRACE_ISR_EXIT or event.event_id == TraceEvents.TX_TRACE_THREAD_SUSPEND:
-                    thr_status[new_thread_ptr].start_timestamp = self.get_timestamp(sequential, event.time_stamp, tick_freq)
-                    # save old threads run
-                    thr_status[thread_executing].runs.append((thr_status[thread_executing].start_timestamp,
-                                                              self.get_timestamp(sequential, event.time_stamp, tick_freq) -
-                                                              thr_status[thread_executing].start_timestamp))
-                    if thr_status[new_thread_ptr].waiting:
-                        thr_status[new_thread_ptr].waiting = False
-                        thr_status[new_thread_ptr].waits.append((thr_status[new_thread_ptr].waiting_start,
-                                                                 self.get_timestamp(sequential, event.time_stamp, tick_freq) -
-                                                                 thr_status[new_thread_ptr].waiting_start))
-                else:
-                    if new_thread_ptr != THREAD_POINTER_IRQ:
-                        thr_status[new_thread_ptr].start_timestamp = thr_status[thread_executing].last_timestamp
-                        # save old threads run
-                        thr_status[thread_executing].runs.append((thr_status[thread_executing].start_timestamp,
-                                                                  thr_status[thread_executing].last_timestamp -
-                                                                  thr_status[thread_executing].start_timestamp))
-                    else:
-                        thr_status[new_thread_ptr].start_timestamp = self.get_timestamp(sequential, event.time_stamp, tick_freq)
-                        # save old threads run
-                        thr_status[thread_executing].runs.append((thr_status[thread_executing].start_timestamp,
-                                                                  self.get_timestamp(sequential, event.time_stamp, tick_freq) -
-                                                                  thr_status[thread_executing].start_timestamp))
+                thr_status[new_thread_ptr].start_timestamp = self.get_timestamp(sequential, event.time_stamp, tick_freq)
+                # save old threads run
+                thr_status[thread_executing].runs.append((thr_status[thread_executing].start_timestamp,
+                                                          self.get_timestamp(sequential, event.time_stamp, tick_freq) -
+                                                          thr_status[thread_executing].start_timestamp))
+                if thr_status[new_thread_ptr].waiting:
+                    thr_status[new_thread_ptr].waiting = False
+                    thr_status[new_thread_ptr].waits.append((thr_status[new_thread_ptr].waiting_start,
+                                                             self.get_timestamp(sequential, event.time_stamp, tick_freq) -
+                                                             thr_status[new_thread_ptr].waiting_start))
 
                 # set new thread initial values
                 thr_status[new_thread_ptr].active = True
@@ -479,10 +469,10 @@ class TraceX:
 
         pass
     @staticmethod
-    def check_highest_prio_thread(thr_status: dict[Any, Any]) -> int:
+    def check_highest_prio_thread(thr_status: dict[Any, Any], executing: int = None) -> int:
         new_thread_ptr = THREAD_POINTER_IDLE
         for thread in thr_status:
-            if thr_status[thread].waiting:
+            if thr_status[thread].waiting or thread == executing:
                 new_thread_ptr = thread
                 break
         return new_thread_ptr
