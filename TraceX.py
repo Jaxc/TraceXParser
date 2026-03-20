@@ -320,7 +320,7 @@ class TraceX:
             if self.trace_events[i].event_id != TraceEvents.TX_TRACE_NO_EVENT:
                 if self.trace_events[i].time_stamp < first_time_stamp:
                     #solution is to just add 2^32 to the wrapped around timestamps
-                    self.trace_events[i].time_stamp += 2^32
+                    self.trace_events[i].time_stamp += 2**32
 
 
     def extract_registry(self, tracex_data):
