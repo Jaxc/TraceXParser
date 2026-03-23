@@ -246,6 +246,7 @@ class trace_entry:
 @dataclass(order=True)
 class thread_status:
     name : str
+    priority : int
     active : bool
     waiting : bool
     waiting_start : int
@@ -253,6 +254,34 @@ class thread_status:
     last_timestamp : int
     runs : list[tuple]
     waits : list[tuple]
+
+class WaitQueue:
+    def __init__(self):
+        self._queues: dict[int, list[int]] = {}
+
+    def add(self, pointer: int, priority: int):
+        q = self._queues.setdefault(priority, [])
+        if pointer not in q:
+            q.append(pointer)
+
+    def add_front(self, pointer: int, priority: int):
+        q = self._queues.setdefault(priority, [])
+        if pointer not in q:
+            q.insert(0, pointer)
+
+    def remove(self, pointer: int, priority: int):
+        q = self._queues.get(priority)
+        if q and pointer in q:
+            q.remove(pointer)
+
+    def pop_best(self):
+        best_prio = min((p for p, q in self._queues.items() if q), default=None)
+        if best_prio is None:
+            return None
+        return self._queues[best_prio].pop(0)
+
+    def best_or_idle(self) -> int:
+        return self.pop_best() or THREAD_POINTER_IDLE
 
 class TraceX:
     TRACE_HEADER_SIZE = 32
@@ -285,6 +314,12 @@ class TraceX:
 
         self.extract_registry(tracex_data)
         self.extract_payload(tracex_data)
+
+        # Thread priorities
+        self.thread_priorities = {THREAD_POINTER_IRQ: 0, THREAD_POINTER_IDLE: 0xFFFFFFFF}
+        for reg in self.registries:
+            if reg.type == TYPE_THREAD and reg.pointer not in self.thread_priorities:
+                self.thread_priorities[reg.pointer] = (reg.reserved >> 8) & 0xFF
 
         self.timestamp = 0
 
@@ -371,11 +406,12 @@ class TraceX:
         for registry in self.registries:
             if registry.type == TYPE_THREAD:
                 registry_threads.append(registry)
-                thr_status[registry.pointer] = thread_status(registry.name, False, False, 0, 0, 0, [], [])
-
-
+                prio = self.thread_priorities.get(registry.pointer, 0xFFFF)
+                thr_status[registry.pointer] = thread_status(registry.name, prio, False, False, 0, 0, 0, [], [])
 
         n_threads = len(registry_threads)
+
+        wait_q = WaitQueue()
 
         #special handling for the first event
         thread_executing = self.trace_events[i].thread_pointer
@@ -395,31 +431,48 @@ class TraceX:
 
             final_timestamp = self.get_timestamp(sequential, event.time_stamp, tick_freq)
 
-            new_thread_ptr = event.thread_pointer
+            new_thread_ptr = thread_executing
             match event.event_id:
                 case TraceEvents.TX_TRACE_THREAD_RESUME:
                     if not thr_status[event.information_1].waiting:
                         thr_status[event.information_1].waiting = True
                         thr_status[event.information_1].waiting_start = self.get_timestamp(sequential, event.time_stamp, tick_freq)
+                    wait_q.add(event.information_1, thr_status[event.information_1].priority)
                     # Preemption
-                    if self.check_highest_prio_thread(thr_status, thread_executing) != thread_executing:
+                    if thr_status[event.information_1].priority < thr_status[thread_executing].priority:
+                        if thread_executing != THREAD_POINTER_IDLE and thread_executing != THREAD_POINTER_IRQ:
+                            if not thr_status[thread_executing].waiting:
+                                thr_status[thread_executing].waiting = True
+                                thr_status[thread_executing].waiting_start = self.get_timestamp(sequential, event.time_stamp, tick_freq)
+                            wait_q.add(thread_executing, thr_status[thread_executing].priority)
+                        wait_q.remove(event.information_1, thr_status[event.information_1].priority)
+                        new_thread_ptr = event.information_1
+                case TraceEvents.TX_TRACE_THREAD_SUSPEND:
+                    thr_status[event.information_1].waiting = False
+                    wait_q.remove(event.information_1, thr_status[event.information_1].priority)
+                    if event.information_1 == thread_executing:
+                        new_thread_ptr = wait_q.best_or_idle()
+
+                case TraceEvents.TX_TRACE_TIME_SLICE:
+                    # Round-robin, put the current executing thread at the end of the queue
+                    wait_q.add(thread_executing, thr_status[thread_executing].priority)
+                    next_ptr = wait_q.pop_best()
+                    if next_ptr is not None and next_ptr != thread_executing:
                         if not thr_status[thread_executing].waiting:
                             thr_status[thread_executing].waiting = True
                             thr_status[thread_executing].waiting_start = self.get_timestamp(sequential, event.time_stamp, tick_freq)
-                        new_thread_ptr = self.check_highest_prio_thread(thr_status)
-                case TraceEvents.TX_TRACE_THREAD_SUSPEND:
-                    thr_status[event.information_1].waiting = False
-                    new_thread_ptr = self.check_highest_prio_thread(thr_status)
-
-                case TraceEvents.TX_TRACE_TIME_SLICE:
-                    continue
+                        new_thread_ptr = next_ptr
+                    else:
+                        wait_q.remove(thread_executing, thr_status[thread_executing].priority)
                 case TraceEvents.TX_TRACE_ISR_EXIT:
-                    new_thread_ptr = self.check_highest_prio_thread(thr_status)
+                    new_thread_ptr = wait_q.best_or_idle()
                 case TraceEvents.TX_TRACE_ISR_ENTER:
                     if thread_executing != THREAD_POINTER_IDLE and thread_executing != THREAD_POINTER_IRQ:
                         if not thr_status[thread_executing].waiting:
                             thr_status[thread_executing].waiting = True
                             thr_status[thread_executing].waiting_start = self.get_timestamp(sequential, event.time_stamp, tick_freq)
+                        wait_q.add_front(thread_executing, thr_status[thread_executing].priority)
+                    new_thread_ptr = THREAD_POINTER_IRQ
                 case _:
                     pass
 
@@ -468,14 +521,6 @@ class TraceX:
         self.plot(first_timstamp, final_timestamp, n_threads, thr_status)
 
         pass
-    @staticmethod
-    def check_highest_prio_thread(thr_status: dict[Any, Any], executing: int = None) -> int:
-        new_thread_ptr = THREAD_POINTER_IDLE
-        for thread in thr_status:
-            if thr_status[thread].waiting or thread == executing:
-                new_thread_ptr = thread
-                break
-        return new_thread_ptr
 
     def plot(self, first_timestamp: int, final_timestamp: int, n_threads: int, thr_status: dict[Any, Any]):
         fig, ax = plt.subplots()
